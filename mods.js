@@ -621,3 +621,168 @@
     document.addEventListener("DOMContentLoaded", start);
   }
 })();
+(function () {
+  "use strict";
+
+  if (window.EggyMapMods) return;
+  window.EggyMapMods = true;
+
+  var flat = false;
+  var timer = null;
+
+  function runtime() {
+    return window.cr_getC2Runtime && window.cr_getC2Runtime();
+  }
+
+  function tracks() {
+    var g = runtime();
+    return g && g.types && g.types.t6 ? g.types.t6.instances : [];
+  }
+
+  function mapArray() {
+    var g = runtime();
+    return g && g.types && g.types.t21 && g.types.t21.instances
+      ? g.types.t21.instances[0]
+      : null;
+  }
+
+  function randomFrame() {
+    return 1 + Math.floor(Math.random() * 17);
+  }
+
+  function regenerateMap() {
+    var g = runtime();
+    var arr = mapArray();
+
+    if (!g || !arr || !arr.arr) return;
+
+    for (var i = 1; i < arr.arr.length; i++) {
+      arr.arr[i][0][0] = randomFrame();
+    }
+
+    tracks().forEach(function (t) {
+      var v = t.instance_vars;
+      if (!v) return;
+
+      var index = v[0] * 5 + v[1];
+      if (index < 1 || index >= arr.arr.length) return;
+
+      var frame = arr.arr[index][0][0];
+
+      t.__emBaseFrame = frame;
+
+      if (flat) {
+        t.cur_frame = 0;
+        t.__emFlatApplied = true;
+      } else {
+        t.cur_frame = frame;
+        t.__emFlatApplied = false;
+      }
+
+      if (t.set_bbox_changed) t.set_bbox_changed();
+    });
+
+    if (g.running_layout) g.running_layout.redraw = true;
+  }
+
+  function applyFlatMap() {
+    tracks().forEach(function (t) {
+      if (!t.instance_vars) return;
+
+      if (flat) {
+        if (!t.__emFlatApplied) {
+          t.__emBaseFrame = t.cur_frame;
+          t.__emFlatApplied = true;
+        }
+
+        if (t.cur_frame !== 0) {
+          t.cur_frame = 0;
+          if (t.set_bbox_changed) t.set_bbox_changed();
+        }
+      } else if (t.__emFlatApplied) {
+        t.cur_frame = t.__emBaseFrame === undefined
+          ? t.cur_frame
+          : t.__emBaseFrame;
+
+        t.__emFlatApplied = false;
+
+        if (t.set_bbox_changed) t.set_bbox_changed();
+      }
+    });
+  }
+
+  function createButton(label, callback) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "em-btn";
+    button.textContent = label;
+    button.addEventListener("click", callback);
+    return button;
+  }
+
+  function install() {
+    var panel = document.getElementById("em-panel");
+    if (!panel) return;
+
+    var body = panel.querySelector(".em-body");
+    if (!body || body.querySelector("#em-regenerate-map")) return;
+
+    var regenRow = document.createElement("div");
+    regenRow.className = "em-row";
+
+    var regen = createButton("regenerate map", regenerateMap);
+    regen.id = "em-regenerate-map";
+
+    regenRow.appendChild(regen);
+    body.appendChild(regenRow);
+
+    var flatRow = document.createElement("div");
+    flatRow.className = "em-row";
+
+    var label = document.createElement("label");
+    label.style.display = "flex";
+    label.style.alignItems = "center";
+    label.style.gap = "8px";
+    label.style.padding = "3px 0";
+
+    var checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.style.width = "15px";
+    checkbox.style.height = "15px";
+    checkbox.style.accentColor = "#fff";
+    checkbox.style.margin = "0";
+
+    checkbox.addEventListener("change", function () {
+      flat = checkbox.checked;
+      applyFlatMap();
+    });
+
+    label.appendChild(checkbox);
+    label.appendChild(document.createTextNode("flat map"));
+    flatRow.appendChild(label);
+    body.appendChild(flatRow);
+
+    timer = setInterval(function () {
+      if (flat) applyFlatMap();
+    }, 200);
+  }
+
+  var attempts = 0;
+
+  var installer = setInterval(function () {
+    install();
+    attempts++;
+
+    if (document.getElementById("em-regenerate-map") || attempts > 100) {
+      clearInterval(installer);
+    }
+  }, 200);
+
+  window.EggyMapMods = {
+    regenerate: regenerateMap,
+    setFlat: function (enabled) {
+      flat = !!enabled;
+      applyFlatMap();
+    }
+  };
+})();
