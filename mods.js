@@ -2,26 +2,81 @@
   "use strict";
   if (window.EggyMods) return;
 
-
   var INF_TIME = 1000000;
+  var PITCH = 1.06;
   var rt = null;
   var ready = false;
   var speedFactor = 1;
   var pendingScore = null;
+  var holder = null;
+  var origTrigger = null;
+  var postCollide = null;
   var lastTry = { MAGNET: 0, FREEZE: 0 };
   var state = { invincible: false, infMagnet: false, infFreeze: false };
 
-  var T = { egg: "t5", car: "t3", tyre: "t4", bar: "t42", pickup: "t25", bestText: "t40" };
+  var T = { egg: "t5", car: "t3", tyre: "t4", track: "t6", bar: "t42", pickup: "t25", bestText: "t40" };
 
   function safe(label, fn) {
     try { return fn(); } catch (err) { console.error("[mod menu] " + label + ":", err); }
   }
 
+  function installAudioPitch() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (AC && AC.prototype.createBufferSource && !AC.prototype.__emPitch) {
+      var origCreate = AC.prototype.createBufferSource;
+      AC.prototype.createBufferSource = function () {
+        var src = origCreate.apply(this, arguments);
+        var real = src.playbackRate;
+        var proxy = {
+          get value() { return real.value / PITCH; },
+          set value(v) { real.value = v * PITCH; },
+          setValueAtTime: function (v, t) { return real.setValueAtTime(v * PITCH, t); },
+          linearRampToValueAtTime: function (v, t) { return real.linearRampToValueAtTime(v * PITCH, t); },
+          exponentialRampToValueAtTime: function (v, t) { return real.exponentialRampToValueAtTime(v * PITCH, t); },
+          cancelScheduledValues: function (t) { return real.cancelScheduledValues(t); }
+        };
+        try {
+          Object.defineProperty(src, "playbackRate", { get: function () { return proxy; }, configurable: true });
+          real.value = PITCH;
+        } catch (err) {}
+        return src;
+      };
+      AC.prototype.__emPitch = true;
+    }
+    if (window.HTMLMediaElement && !HTMLMediaElement.prototype.__emPitch) {
+      var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate");
+      if (desc && desc.get && desc.set) {
+        var ensure = function (node) {
+          if (node.__emRate) return;
+          node.__emRate = true;
+          try {
+            node.preservesPitch = false;
+            node.mozPreservesPitch = false;
+            node.webkitPreservesPitch = false;
+          } catch (err) {}
+          desc.set.call(node, desc.get.call(node) * PITCH);
+        };
+        Object.defineProperty(HTMLMediaElement.prototype, "playbackRate", {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: function () { return desc.get.call(this) / PITCH; },
+          set: function (v) { ensure(this); desc.set.call(this, v * PITCH); }
+        });
+        var origPlay = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          ensure(this);
+          return origPlay.apply(this, arguments);
+        };
+        HTMLMediaElement.prototype.__emPitch = true;
+      }
+    }
+  }
+
   function findGlobal(name) {
-    var list = rt && rt.all_global_vars;
-    if (!list) return null;
-    for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].name === name) return list[i];
+    var arr = rt && rt.all_global_vars;
+    if (!arr) return null;
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] && arr[i].name === name) return arr[i];
     }
     return null;
   }
@@ -41,7 +96,22 @@
   }
 
   function inRun() {
-    return getVar("gameSequence") === getVar("SEQ_GP");
+    return ready && list(T.egg).length > 0 && list(T.car).length > 0;
+  }
+
+  function physicsOf(inst) {
+    var arr = inst && inst.behavior_insts;
+    if (!arr) return null;
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] && arr[i].body) return arr[i];
+    }
+    return null;
+  }
+
+  function normAngle(a) {
+    while (a > Math.PI) a -= 2 * Math.PI;
+    while (a < -Math.PI) a += 2 * Math.PI;
+    return a;
   }
 
   var statusEl, statusTimer;
@@ -53,12 +123,12 @@
   }
 
   function installTriggerHook() {
-    var postCollide = window.cr && cr.behaviors && cr.behaviors.rojoChipmunkBeta &&
+    postCollide = window.cr && cr.behaviors && cr.behaviors.rojoChipmunkBeta &&
       cr.behaviors.rojoChipmunkBeta.prototype.cnds.onPostCollide;
-    var original = rt.trigger;
+    origTrigger = rt.trigger;
     rt.trigger = function (method) {
       if (state.invincible && postCollide && method === postCollide) return false;
-      return original.apply(this, arguments);
+      return origTrigger.apply(this, arguments);
     };
   }
 
@@ -71,7 +141,7 @@
 
   function startPower(type) {
     var eggs = list(T.egg), cars = list(T.car);
-    if (!inRun() || !eggs.length || !cars.length) return false;
+    if (!eggs.length || !cars.length) return false;
     var live = findBars(type);
     if (live.length) {
       live.forEach(function (b) { b.instance_vars[2] = INF_TIME; });
@@ -127,13 +197,13 @@
 
   function setScore(n) {
     if (!ready) return false;
-    if (inRun() && list(T.egg).length) {
+    if (list(T.egg).length) {
       applyScore(n);
       pendingScore = null;
       setStatus("score set to " + n + "m");
     } else {
       pendingScore = n;
-      setStatus("score " + n + "m will apply when a run starts");
+      setStatus("score " + n + "m will apply when an egg appears");
     }
     return true;
   }
@@ -147,20 +217,108 @@
     return true;
   }
 
+  function trackHolder() {
+    var eggs = list(T.egg), cars = list(T.car);
+    if (eggs.length !== 1 || cars.length !== 1) return;
+    var e = eggs[0], c = cars[0];
+    var dx = e.x - c.x, dy = e.y - c.y;
+    if (Math.sqrt(dx * dx + dy * dy) > 250) return;
+    var cs = Math.cos(-c.angle), sn = Math.sin(-c.angle);
+    var lx = dx * cs - dy * sn, ly = dx * sn + dy * cs;
+    if (!holder) holder = { x: lx, y: ly };
+    else {
+      holder.x += (lx - holder.x) * 0.2;
+      holder.y += (ly - holder.y) * 0.2;
+    }
+  }
+
   function spawnEgg() {
     if (!ready) return false;
-    if (!list(T.car).length) { setStatus("start a run first"); return false; }
+    var cars = list(T.car);
+    if (!cars.length) { setStatus("start a run first"); return false; }
+    var car = cars[0];
     var before = list(T.egg).slice();
     var base = before[0];
     if (!call("Spawn_aEgg")) return false;
+    var carPhys = physicsOf(car);
     list(T.egg).forEach(function (e) {
-      if (before.indexOf(e) < 0) {
-        e.y -= 250;
-        if (base) e.instance_vars[2] = base.instance_vars[2];
-        e.set_bbox_changed();
+      if (before.indexOf(e) >= 0) return;
+      if (holder) {
+        var cs = Math.cos(car.angle), sn = Math.sin(car.angle);
+        e.x = car.x + holder.x * cs - holder.y * sn;
+        e.y = car.y + holder.x * sn + holder.y * cs;
+        e.angle = car.angle;
+      }
+      if (base) e.instance_vars[2] = base.instance_vars[2];
+      e.set_bbox_changed();
+      var ep = physicsOf(e);
+      if (ep && carPhys && ep.body.setVel && carPhys.body.getVel) {
+        ep.body.setVel(carPhys.body.getVel());
       }
     });
     return true;
+  }
+
+  function zeroMotion(inst) {
+    var p = physicsOf(inst);
+    if (!p) return;
+    var zero = window.cp && cp.v ? cp.v(0, 0) : { x: 0, y: 0 };
+    if (p.body.setVel) p.body.setVel(zero);
+    if (p.body.setAngVel) p.body.setAngVel(0);
+    if (p.body.activate) p.body.activate();
+  }
+
+  function unflipCar() {
+    if (!ready) return false;
+    var cars = list(T.car);
+    if (!cars.length) { setStatus("no car found"); return false; }
+    var car = cars[0];
+    var a = normAngle(car.angle);
+    if (Math.cos(a) > 0) { setStatus("car is already upright"); return false; }
+    var delta = -a, cx = car.x, cy = car.y, lift = 150;
+    var cs = Math.cos(delta), sn = Math.sin(delta);
+    var parts = [car].concat(list(T.tyre));
+    list(T.egg).forEach(function (e) {
+      var dx = e.x - cx, dy = e.y - cy;
+      if (Math.sqrt(dx * dx + dy * dy) < 400) parts.push(e);
+    });
+    parts.forEach(function (inst) {
+      var dx = inst.x - cx, dy = inst.y - cy;
+      inst.x = cx + dx * cs - dy * sn;
+      inst.y = cy + dx * sn + dy * cs - lift;
+      inst.angle = normAngle(inst.angle + delta);
+      inst.set_bbox_changed();
+      zeroMotion(inst);
+    });
+    setStatus("car flipped upright");
+    return true;
+  }
+
+  function endRun() {
+    if (!ready) return false;
+    var eggs = list(T.egg);
+    if (!eggs.length) { setStatus("no egg to break"); return false; }
+    var egg = eggs[0];
+    var phys = physicsOf(egg);
+    var tracks = list(T.track);
+    if (!phys || !tracks.length || !postCollide) { setStatus("couldn't end run"); return false; }
+    var track = tracks[0], best = Infinity;
+    tracks.forEach(function (t) {
+      var d = Math.abs(t.x - egg.x);
+      if (d < best) { best = d; track = t; }
+    });
+    var arbiter = {
+      swappedColl: false,
+      getB: function () { return { body: { c2obj: { inst: track } } }; },
+      totalKE: function () { return 0; },
+      contacts: []
+    };
+    phys.Arbiter = arbiter;
+    phys.swapped = false;
+    var ran = safe("end run", function () { return origTrigger.call(rt, postCollide, egg); });
+    phys.Arbiter = null;
+    setStatus(ran ? "run ended" : "run already over");
+    return !!ran;
   }
 
   function setSpeed(factor) { speedFactor = factor; }
@@ -177,7 +335,7 @@
     list(T.car).forEach(function (c) {
       var v = c.instance_vars, cur = v[9];
       if (c.__emApplied === undefined || cur !== c.__emApplied) c.__emBase = cur;
-      var want = c.__emBase / speedFactor;
+      var want = speedFactor > 0 ? c.__emBase / speedFactor : c.__emBase;
       if (cur !== want) v[9] = want;
       c.__emApplied = want;
     });
@@ -196,7 +354,8 @@
 
   function slowTick() {
     if (!ready) return;
-    if (pendingScore !== null && inRun() && list(T.egg).length) {
+    trackHolder();
+    if (pendingScore !== null && list(T.egg).length) {
       applyScore(pendingScore);
       pendingScore = null;
     }
@@ -206,7 +365,7 @@
 
   function debug() {
     var info = {
-      ready: ready, inRun: ready && inRun(), state: state, speedFactor: speedFactor, pendingScore: pendingScore,
+      ready: ready, inRun: inRun(), state: state, speedFactor: speedFactor, pendingScore: pendingScore, holder: holder,
       gameSequence: getVar("gameSequence"), SEQ_GP: getVar("SEQ_GP"), GAME_START: getVar("GAME_START"),
       myScore: getVar("myScore"), myBestDistance: getVar("myBestDistance"), SCORE_PER_PIXEL: getVar("SCORE_PER_PIXEL"),
       hasC2CallFunction: typeof window.c2_callFunction
@@ -214,7 +373,7 @@
     console.log(info);
     [["eggs", T.egg], ["cars", T.car], ["tyres", T.tyre], ["bars", T.bar], ["pickups", T.pickup], ["bestText", T.bestText]].forEach(function (p) {
       console.log(p[0] + ":", list(p[1]).map(function (i) {
-        return { uid: i.uid, x: Math.round(i.x), y: Math.round(i.y), text: i.text, vars: i.instance_vars && i.instance_vars.slice() };
+        return { uid: i.uid, x: Math.round(i.x), y: Math.round(i.y), angle: i.angle, text: i.text, vars: i.instance_vars && i.instance_vars.slice() };
       }));
     });
     return info;
@@ -235,6 +394,7 @@
     "#em-panel label{display:flex;align-items:center;gap:8px;padding:3px 0;cursor:pointer}",
     "#em-panel input[type=checkbox]{width:15px;height:15px;accent-color:#fff;margin:0}",
     "#em-panel .em-row{display:flex;gap:6px;margin:6px 0;align-items:center}",
+    "#em-panel .em-lab{margin-top:8px;font-size:12px;opacity:.85}",
     "#em-panel input[type=number]{flex:1;min-width:0;width:0;padding:5px 7px;border-radius:6px;border:1px solid #fff;",
     "background:#000;color:#fff;font:inherit;outline:none;-moz-appearance:textfield;appearance:textfield}",
     "#em-panel input[type=number]::-webkit-inner-spin-button,#em-panel input[type=number]::-webkit-outer-spin-button{",
@@ -290,8 +450,9 @@
   }
 
   function addSpeedSlider(parent) {
+    parent.appendChild(el("div", { "class": "em-lab" }, "car speed"));
     var row = el("div", { "class": "em-row" });
-    var input = el("input", { type: "range", min: "50", max: "300", step: "5", value: "100" });
+    var input = el("input", { type: "range", min: "0", max: "500", step: "5", value: "100" });
     var val = el("span", { "class": "em-val" }, "100%");
     input.addEventListener("input", function () {
       var pct = Number(input.value);
@@ -351,15 +512,26 @@
 
     var invCb = addToggle(body, "invincible", "invincible egg", function () {});
     var magCb = addToggle(body, "infMagnet", "infinite magnet", function (on) {
-      if (on) { lastTry.MAGNET = 0; if (!startPower("MAGNET")) setStatus("magnet will start once a run is going"); }
-      else stopPower("MAGNET");
+      if (on) {
+        lastTry.MAGNET = 0;
+        if (!startPower("MAGNET")) setStatus("couldn't start magnet yet, retrying");
+      } else stopPower("MAGNET");
     });
     var frzCb = addToggle(body, "infFreeze", "infinite freeze egg", function (on) {
-      if (on) { lastTry.FREEZE = 0; if (!startPower("FREEZE")) setStatus("freeze will start once a run is going"); }
-      else stopPower("FREEZE");
+      if (on) {
+        lastTry.FREEZE = 0;
+        if (!startPower("FREEZE")) setStatus("couldn't start freeze yet, retrying");
+      } else stopPower("FREEZE");
     });
 
-    addButton(body, "spawn extra egg", function () { spawnEgg(); });
+    var btnRow = el("div", { "class": "em-row" });
+    addButton(btnRow, "spawn extra egg", function () { spawnEgg(); });
+    body.appendChild(btnRow);
+
+    var btnRow2 = el("div", { "class": "em-row" });
+    addButton(btnRow2, "unflip car", function () { unflipCar(); });
+    addButton(btnRow2, "end run", function () { endRun(); });
+    body.appendChild(btnRow2);
 
     addSpeedSlider(body);
 
@@ -404,10 +576,14 @@
     setBest: setBest,
     setSpeed: setSpeed,
     spawnEgg: spawnEgg,
+    unflipCar: unflipCar,
+    endRun: endRun,
     debug: debug
   };
 
   function start() { safe("build", buildPanel); }
+
+  safe("audio", installAudioPitch);
 
   if (document.body) {
     start();
