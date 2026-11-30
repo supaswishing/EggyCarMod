@@ -132,6 +132,35 @@
     };
   }
 
+  function installCameraHook() {
+    var proto = Object.getPrototypeOf(rt.running_layout);
+    if (!proto || proto.__emCam || !proto.scrollToX || !proto.scrollToY) return;
+    var origX = proto.scrollToX, origY = proto.scrollToY;
+    proto.scrollToX = function (x) {
+      if (state.invincible && this === rt.running_layout) {
+        var c = list(T.car)[0];
+        if (c) {
+          var k = (getVar("cameraLerp") || 3) * rt.dt;
+          x = this.scrollX + (c.x - this.scrollX) * k;
+        }
+      }
+      return origX.call(this, x);
+    };
+    proto.scrollToY = function (y) {
+      if (state.invincible && this === rt.running_layout) {
+        var c = list(T.car)[0];
+        if (c) {
+          var k = (getVar("cameraLerp") || 3) * rt.dt;
+          var top = (getVar("TRACK_POS_Y") || 1440) - (getVar("CANVAS_MID_Y") || 0);
+          var target = Math.min(Math.max(c.y + (getVar("cameraOY") || 0), 0), top);
+          y = this.scrollY + (target - this.scrollY) * k;
+        }
+      }
+      return origY.call(this, y);
+    };
+    proto.__emCam = true;
+  }
+
   function findBars(type) {
     return list(T.bar).filter(function (b) {
       var v = b.instance_vars;
@@ -348,6 +377,7 @@
     rt = r;
     if (!findGlobal("myCoins") || !rt.types[T.egg]) return false;
     installTriggerHook();
+    safe("camera", installCameraHook);
     ready = true;
     return true;
   }
